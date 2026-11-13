@@ -1218,9 +1218,9 @@ contains
     call fldbun_getdata1d(is_local%wrap%FBImp(compglc(ns),compglc(ns)), Sg_frac_fieldname, frac_g, rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-    ! get  frac_g_ec - the glc_elevclass gives the elevation class of each
-    ! glc grid cell, assuming that the grid cell is ice-covered, spans [1 -> ungriddedcount]
-    call field_getdata2d(toglc_frlnd(ns)%field_frac_g_ec, frac_g_ec, rc=rc) ! module field
+    ! get frac_g_ec - the fractional ice cover for each glc elevation class (including the
+    ! bare land elevation class), spans [1 -> ungriddedcount]
+    call field_getdata2d(toglc_frlnd(ns)%field_frac_g_ec, frac_g_ec, rc=rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
     call glc_get_fractional_icecov(ungriddedCount-1, topo_g, frac_g, frac_g_ec, logunit)
 
