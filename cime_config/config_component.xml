@@ -1339,11 +1339,13 @@
     <default_value>UNSET</default_value>
     <group>run_domain</group>
     <file>env_run.xml</file>
-    <desc>used only if if PTS_LAT and PTS_LON are greater than or
-          equal to 0.  If this is the case then if PTS_DOMAINFILE is not
-          equal to UNSET a nearest neighbor search of PTS_DOMAINFILE using
-          PTS_LAT and PTS_LON will be done and the component mesh will have
-          this nearest neighbor value. </desc>
+    <desc>Used only in single column mode, i.e. when PTS_LAT and PTS_LON are
+          set (greater than -999).  UNSET: single point mode (PTS_LAT/PTS_LON used as
+          given, the point taken to be all land or all ocean).  mesh: no domain file: the
+          column is the element of the atmosphere mesh nearest PTS_LAT/PTS_LON, with land
+          and ocean fractions computed from the mask mesh as in a 3-D run.  Otherwise, a
+          domain file in which a nearest neighbor search for PTS_LAT/PTS_LON gives the
+          point, its area, mask and land fraction.</desc>
   </entry>
 
   <!-- ======================================================================= -->
