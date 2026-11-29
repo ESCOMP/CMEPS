@@ -31,9 +31,12 @@ module ESM
 
   ! Single-column values, computed once and reused for every component:
   ! esm_set_single_column_attributes is called for each component, and the values
-  ! (in mesh mode: a mesh read and a regrid) are the same for all of them.
+  ! (in mesh mode: a mesh read and a regrid) are the same for all of them.  The
+  ! driver settings they were computed from are saved too, and every later call
+  ! must have the same ones.
   logical           :: scol_cached = .false.
-  character(len=CL) :: scol_cache_key = ' '
+  character(len=:), allocatable :: scol_saved_domainfile, scol_saved_meshfile
+  real(r8)          :: scol_saved_lon, scol_saved_lat   ! requested point (PTS_LON, PTS_LAT)
   real(r8)          :: scol_c_lon, scol_c_lat, scol_c_area, scol_c_lndfrac, scol_c_ocnfrac
   integer           :: scol_c_lndmask, scol_c_ocnmask, scol_c_ni, scol_c_nj
 
@@ -1202,7 +1205,6 @@ contains
     integer                :: spatialdim
     real(r8), pointer      :: ownedElemCoords(:)
     real(r8), pointer      :: elemCoords(:,:)  ! (lon:lat, element) view of ownedElemCoords
-    character(len=CL)      :: cache_key        ! inputs the saved single-column values belong to
     type(ESMF_CoordSys_Flag) :: coordSys
     real(r8), pointer      :: latMesh(:)
     real(r8), pointer      :: lonMesh(:)
@@ -1296,10 +1298,24 @@ contains
                        'scol_ocnfrac'/), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-       write(cache_key,'(a,es24.16e3,es24.16e3)') trim(single_column_lnd_domainfile)//' '// &
-            trim(single_column_global_meshfile), scol_lon, scol_lat
+       if (scol_cached) then
+          ! the settings come from the driver, so they are the same for every component
+          if (trim(single_column_lnd_domainfile) /= scol_saved_domainfile .or. &
+              trim(single_column_global_meshfile) /= scol_saved_meshfile .or. &
+              scol_lon /= scol_saved_lon .or. scol_lat /= scol_saved_lat) then
+             call shr_log_error(trim(subname)//' ERROR: single-column settings for '//trim(compname)// &
+                  ' differ from those of an earlier component (single_column_lnd_domainfile,'// &
+                  ' single_column_global_meshfile, scol_lon, scol_lat)', rc=rc)
+             return
+          end if
+       else
+          scol_saved_domainfile = trim(single_column_lnd_domainfile)
+          scol_saved_meshfile   = trim(single_column_global_meshfile)
+          scol_saved_lon        = scol_lon
+          scol_saved_lat        = scol_lat
+       end if
 
-       if (scol_cached .and. trim(cache_key) == trim(scol_cache_key)) then
+       if (scol_cached) then
 
           ! computed for an earlier component
           scol_lon     = scol_c_lon
@@ -1326,13 +1342,15 @@ contains
           if (chkerr(rc,__LINE__,u_FILE_u)) return
           if (spatialDim /= 2 .or. .not. (coordSys == ESMF_COORDSYS_SPH_DEG)) then
              call shr_log_error(trim(subname)//' ERROR: single column mesh mode needs mesh_atm'// &
-                  ' in 2-d spherical coordinates in degrees (lon, lat)')
+                  ' in 2-d spherical coordinates in degrees (lon, lat)', rc=rc)
+             return
           end if
           allocate(ownedElemCoords(spatialDim*lsize))
           call ESMF_MeshGet(mesh, ownedElemCoords=ownedElemCoords, rc=rc)
           if (chkerr(rc,__LINE__,u_FILE_u)) return
           elemCoords(1:spatialDim,1:lsize) => ownedElemCoords
-          scol_mesh_n = esm_scol_nearest(elemCoords, scol_lon, scol_lat)
+          call esm_scol_nearest(elemCoords, scol_lon, scol_lat, scol_mesh_n, rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
           scol_lon = elemCoords(1,scol_mesh_n)
           scol_lat = elemCoords(2,scol_mesh_n)
           nullify(elemCoords)
@@ -1353,7 +1371,8 @@ contains
           if (chkerr(rc,__LINE__,u_FILE_u)) return
           if (scol_ocnmask == 0 .and. scol_lndmask == 0) then
              call shr_log_error(trim(subname)//' in single column mode '&
-                  //' ocean and land mask cannot both be zero')
+                  //' ocean and land mask cannot both be zero', rc=rc)
+             return
           end if
           call ESMF_MeshDestroy(mesh, rc=rc)
           if (chkerr(rc,__LINE__,u_FILE_u)) return
@@ -1496,7 +1515,8 @@ contains
              end if
           end do
           if (scol_mesh_n == 0) then
-             call shr_log_error(trim(subname)//' ERROR: no mesh_atm element at the domain file point')
+             call shr_log_error(trim(subname)//' ERROR: no mesh_atm element at the domain file point', rc=rc)
+             return
           end if
           scol_lon  = lonMesh(scol_mesh_n)
           scol_lat  = latMesh(scol_mesh_n)
@@ -1538,7 +1558,6 @@ contains
 
        ! save for the remaining components
        scol_cached    = .true.
-       scol_cache_key = cache_key
        scol_c_lon     = scol_lon
        scol_c_lat     = scol_lat
        scol_c_area    = scol_area
@@ -1596,32 +1615,38 @@ contains
   end subroutine esm_set_single_column_attributes
 
   !================================================================================
-  integer function esm_scol_nearest(coords, lon, lat)
+  subroutine esm_scol_nearest(coords, lon, lat, nearest, rc)
     ! Index of the mesh element nearest lon/lat (degrees), by great-circle distance.
     ! coords(1:2,1:n) holds the elements' (lon, lat) in degrees, e.g. as the 2-d view
     ! of ESMF_MeshGet's ownedElemCoords [lon1, lat1, lon2, lat2, ...]:
     !    elemCoords(1:2,1:n) => ownedElemCoords ;  coords(1,i) = lon_i, coords(2,i) = lat_i
     ! The first of equal minima is returned.
+    use ESMF         , only : ESMF_SUCCESS
     use shr_const_mod, only : pi => shr_const_pi
-    real(r8), intent(in) :: coords(:,:)
-    real(r8), intent(in) :: lon, lat
+    real(r8), intent(in)  :: coords(:,:)
+    real(r8), intent(in)  :: lon, lat
+    integer , intent(out) :: nearest
+    integer , intent(out) :: rc
     real(r8) :: d2r, a, amin
     integer  :: i
+    rc = ESMF_SUCCESS
+    nearest = 0
     if (size(coords,1) /= 2) then
-       call shr_log_error(' (esm_scol_nearest) ERROR: coords must be dimensioned (2, number of elements)')
+       call shr_log_error(' (esm_scol_nearest) ERROR: coords must be dimensioned (2, number of elements)', rc=rc)
+       return
     end if
     d2r  = pi/180._r8
     amin = huge(1._r8)
-    esm_scol_nearest = 1
+    nearest = 1
     do i = 1, size(coords,2)
        a = sin(0.5_r8*d2r*(coords(2,i)-lat))**2 + &
            cos(d2r*lat)*cos(d2r*coords(2,i))*sin(0.5_r8*d2r*(coords(1,i)-lon))**2
        if (a < amin) then
           amin = a
-          esm_scol_nearest = i
+          nearest = i
        end if
     end do
-  end function esm_scol_nearest
+  end subroutine esm_scol_nearest
 
   !================================================================================
   subroutine esm_scol_fractions_from_mesh(gcomp, mesh, n, lndmask, lndfrac, ocnmask, ocnfrac, rc)
