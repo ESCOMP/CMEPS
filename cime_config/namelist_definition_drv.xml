@@ -563,10 +563,19 @@
     <category>single_column</category>
     <group>ALLCOMP_attributes</group>
     <desc>
-      DOMAIN file needed for single column model IF and only if
-      a nearest neighbor search is done to match the PTS_LAT and PTS_LON
-      to the closest point in the domain file. This file is ONLY used in
-      single column mode.
+      Source of the single column's location, area and land/ocean fractions
+      (single column mode only, i.e. PTS_LAT and PTS_LON set):
+      UNSET: single point mode: PTS_LAT/PTS_LON are used as given, the point is
+      taken to be all land or all ocean, and no file is read.
+      mesh: no domain file: the column is the element of the atmosphere mesh
+      (mesh_atm) nearest PTS_LAT/PTS_LON by great-circle distance, and its land
+      and ocean fractions are computed from the mask mesh (mesh_mask) exactly as
+      DOCN and CTSM compute them in a 3-D run.
+      Otherwise, the path of a global DOMAIN file in which a nearest neighbor
+      search matches PTS_LAT and PTS_LON to the closest point, whose area,
+      mask and land fraction are used.
+      Components read this attribute: a value other than UNSET means single
+      column mode to them (e.g. CTSM), so mesh behaves like a domain file there.
     </desc>
     <values>
       <value>$PTS_DOMAINFILE</value>

@@ -29,6 +29,17 @@ module ESM
 
   real(r8) :: scol_spval = -999._r8
 
+  ! Single-column values, computed once and reused for every component:
+  ! esm_set_single_column_attributes is called for each component, and the values
+  ! (in mesh mode: a mesh read and a regrid) are the same for all of them.  The
+  ! driver settings they were computed from are saved too, and every later call
+  ! must have the same ones.
+  logical           :: scol_cached = .false.
+  character(len=:), allocatable :: scol_saved_domainfile, scol_saved_meshfile
+  real(r8)          :: scol_saved_lon, scol_saved_lat   ! requested point (PTS_LON, PTS_LAT)
+  real(r8)          :: scol_c_lon, scol_c_lat, scol_c_area, scol_c_lndfrac, scol_c_ocnfrac
+  integer           :: scol_c_lndmask, scol_c_ocnmask, scol_c_ni, scol_c_nj
+
   character(*), parameter :: u_FILE_u = &
        __FILE__
 
@@ -1168,6 +1179,8 @@ contains
     use ESMF  , only : ESMF_GridComp, ESMF_GridCompGet, ESMF_VM, ESMF_VMGet, ESMF_SUCCESS
     use ESMF  , only : ESMF_Mesh, ESMF_MeshCreate, ESMF_FILEFORMAT_ESMFMESH, ESMF_MeshGet, ESMF_MESHLOC_ELEMENT
     use ESMF  , only : ESMF_Field, ESMF_FieldCreate, ESMF_FieldGet, ESMF_FieldRegridGetArea, ESMF_TYPEKIND_r8
+    use ESMF  , only : ESMF_FieldDestroy, ESMF_MeshDestroy
+    use ESMF  , only : ESMF_CoordSys_Flag, ESMF_COORDSYS_SPH_DEG, operator(==)
 
     ! input/output variables
     character(len=*)    , intent(in)    :: compname
@@ -1191,6 +1204,8 @@ contains
     integer                :: lsize
     integer                :: spatialdim
     real(r8), pointer      :: ownedElemCoords(:)
+    real(r8), pointer      :: elemCoords(:,:)  ! (lon:lat, element) view of ownedElemCoords
+    type(ESMF_CoordSys_Flag) :: coordSys
     real(r8), pointer      :: latMesh(:)
     real(r8), pointer      :: lonMesh(:)
     real(r8), pointer      :: dataptr(:)
@@ -1247,7 +1262,7 @@ contains
 
     ! Set the special value for single column - if pts_lat or pts_lon are equal to the special value
     ! in the component cap - then single column is not activated
-    write(cvalue,*) scol_spval
+    write(cvalue,'(es24.16e3)') scol_spval  ! 17 digits: exact round trip
     call NUOPC_CompAttributeSet(gcomp, name='scol_spval', value=trim(cvalue), rc=rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
 
@@ -1283,7 +1298,94 @@ contains
                        'scol_ocnfrac'/), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-       if (trim(single_column_lnd_domainfile) /= 'UNSET') then
+       if (scol_cached) then
+          ! the settings come from the driver, so they are the same for every component
+          if (trim(single_column_lnd_domainfile) /= scol_saved_domainfile .or. &
+              trim(single_column_global_meshfile) /= scol_saved_meshfile .or. &
+              scol_lon /= scol_saved_lon .or. scol_lat /= scol_saved_lat) then
+             call shr_log_error(trim(subname)//' ERROR: single-column settings for '//trim(compname)// &
+                  ' differ from those of an earlier component (single_column_lnd_domainfile,'// &
+                  ' single_column_global_meshfile, scol_lon, scol_lat)', rc=rc)
+             return
+          end if
+       else
+          scol_saved_domainfile = trim(single_column_lnd_domainfile)
+          scol_saved_meshfile   = trim(single_column_global_meshfile)
+          scol_saved_lon        = scol_lon
+          scol_saved_lat        = scol_lat
+       end if
+
+       if (scol_cached) then
+
+          ! computed for an earlier component
+          scol_lon     = scol_c_lon
+          scol_lat     = scol_c_lat
+          scol_area    = scol_c_area
+          scol_lndmask = scol_c_lndmask
+          scol_lndfrac = scol_c_lndfrac
+          scol_ocnmask = scol_c_ocnmask
+          scol_ocnfrac = scol_c_ocnfrac
+          ni           = scol_c_ni
+          nj           = scol_c_nj
+
+       else if (trim(single_column_lnd_domainfile) == 'mesh') then
+
+          ! No domain file: the column is the element of the atmosphere mesh nearest
+          ! scol_lon/scol_lat, and its land/ocean fractions are computed from the mask
+          ! mesh exactly as DOCN (dshr_set_modelmask) and CTSM
+          ! (lnd_set_lndmask_from_maskmesh) compute them in a 3-D run.
+
+          mesh = ESMF_MeshCreate(filename=trim(single_column_global_meshfile), &
+               fileformat=ESMF_FILEFORMAT_ESMFMESH, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          call ESMF_MeshGet(mesh, spatialDim=spatialDim, numOwnedElements=lsize, coordSys=coordSys, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          if (spatialDim /= 2 .or. .not. (coordSys == ESMF_COORDSYS_SPH_DEG)) then
+             call shr_log_error(trim(subname)//' ERROR: single column mesh mode needs mesh_atm'// &
+                  ' in 2-d spherical coordinates in degrees (lon, lat)', rc=rc)
+             return
+          end if
+          allocate(ownedElemCoords(spatialDim*lsize))
+          call ESMF_MeshGet(mesh, ownedElemCoords=ownedElemCoords, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          elemCoords(1:spatialDim,1:lsize) => ownedElemCoords
+          call esm_scol_nearest(elemCoords, scol_lon, scol_lat, scol_mesh_n, rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          scol_lon = elemCoords(1,scol_mesh_n)
+          scol_lat = elemCoords(2,scol_mesh_n)
+          nullify(elemCoords)
+          deallocate(ownedElemCoords)
+
+          lfield = ESMF_FieldCreate(mesh, ESMF_TYPEKIND_r8, name='area', meshloc=ESMF_MESHLOC_ELEMENT, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          call ESMF_FieldRegridGetArea(lfield, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          call ESMF_FieldGet(lfield, farrayPtr=dataptr, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          scol_area = dataptr(scol_mesh_n)
+          call ESMF_FieldDestroy(lfield, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+          call esm_scol_fractions_from_mesh(gcomp, mesh, scol_mesh_n, &
+               scol_lndmask, scol_lndfrac, scol_ocnmask, scol_ocnfrac, rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          if (scol_ocnmask == 0 .and. scol_lndmask == 0) then
+             call shr_log_error(trim(subname)//' in single column mode '&
+                  //' ocean and land mask cannot both be zero', rc=rc)
+             return
+          end if
+          call ESMF_MeshDestroy(mesh, rc=rc)
+          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          ni = lsize
+          nj = 1
+
+          write(logunit,'(a,i8,2(f13.5,2x))')trim(subname)//' mesh element, scol_lon, scol_lat from '&
+               //trim(single_column_global_meshfile)//' are ',scol_mesh_n,scol_lon,scol_lat
+          write(logunit,'(a,i4,es24.16,i4,es24.16)')trim(subname)//&
+               ' scol_lndmask, scol_lndfrac, scol_ocnmask, scol_ocnfrac (from mesh_mask) are ',&
+               scol_lndmask, scol_lndfrac, scol_ocnmask, scol_ocnfrac
+
+       else if (trim(single_column_lnd_domainfile) /= 'UNSET') then
 
           ! In this case the domain file is not a single point file - but normally a
           ! global domain file where a nearest neighbor search will be done to find
@@ -1400,7 +1502,7 @@ contains
           if (ChkErr(rc,__LINE__,u_FILE_u)) return
           allocate(ownedElemCoords(spatialDim*lsize))
           allocate(lonMesh(lsize), latMesh(lsize))
-          call ESMF_MeshGet(mesh, ownedElemCoords=ownedElemCoords)
+          call ESMF_MeshGet(mesh, ownedElemCoords=ownedElemCoords, rc=rc)
           if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
           scol_mesh_n = 0
@@ -1412,8 +1514,13 @@ contains
                 exit
              end if
           end do
+          if (scol_mesh_n == 0) then
+             call shr_log_error(trim(subname)//' ERROR: no mesh_atm element at the domain file point', rc=rc)
+             return
+          end if
           scol_lon  = lonMesh(scol_mesh_n)
           scol_lat  = latMesh(scol_mesh_n)
+          deallocate(ownedElemCoords, lonMesh, latMesh)
 
           ! Obtain mesh info areas
           lfield = ESMF_FieldCreate(mesh, ESMF_TYPEKIND_r8, name='area', meshloc=ESMF_MESHLOC_ELEMENT, rc=rc)
@@ -1423,36 +1530,13 @@ contains
           call ESMF_FieldGet(lfield, farrayPtr=dataptr, rc=rc)
           if (chkerr(rc,__LINE__,u_FILE_u)) return
           scol_area = dataptr(scol_mesh_n)
-
-          ! Set single column attribute values for all components
-          write(cvalue,*) scol_lon
-          call NUOPC_CompAttributeSet(gcomp, name='scol_lon', value=trim(cvalue), rc=rc)
+          call ESMF_FieldDestroy(lfield, rc=rc)
           if (chkerr(rc,__LINE__,u_FILE_u)) return
-          write(cvalue,*) scol_lat
-          call NUOPC_CompAttributeSet(gcomp, name='scol_lat', value=trim(cvalue), rc=rc)
-          if (chkerr(rc,__LINE__,u_FILE_u)) return
-          write(cvalue,*) scol_area
-          call NUOPC_CompAttributeSet(gcomp, name='scol_area', value=trim(cvalue), rc=rc)
+          call ESMF_MeshDestroy(mesh, rc=rc)
           if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-          ! Write out diagnostic info
           write(logunit,'(a,2(f13.5,2x))')trim(subname)//' nearest neighbor scol_lon and scol_lat in '&
                //trim(single_column_lnd_domainfile)//' are ',scol_lon,scol_lat
-          if (trim(compname) == 'LND') then
-             write(logunit,'(a,i4,f13.5)')trim(subname)//' scol_lndmask, scol_lndfrac are ',&
-                  scol_lndmask, scol_lndfrac
-          else if (trim(compname) == 'OCN') then
-             write(logunit,'(a,i4,f13.5)')trim(subname)//' scol_ocnmask, scol_ocnfrac are ',&
-                  scol_ocnmask, scol_ocnfrac
-          else
-             write(logunit,'(a)')trim(subname)//' atm point has unit mask and unit fraction '
-          end if
-          write(cvalue,*) ni
-          call NUOPC_CompAttributeSet(gcomp, name='scol_ni', value=trim(cvalue), rc=rc)
-          if (chkerr(rc,__LINE__,u_FILE_u)) return
-          write(cvalue,*) nj
-          call NUOPC_CompAttributeSet(gcomp, name='scol_nj', value=trim(cvalue), rc=rc)
-          if (chkerr(rc,__LINE__,u_FILE_u)) return
 
        else
 
@@ -1464,19 +1548,41 @@ contains
           scol_ocnmask = 1
           scol_ocnfrac = 1._r8
           scol_area = 1.e30
-
-          write(cvalue,*) 1
-          call NUOPC_CompAttributeSet(gcomp, name='scol_ni', value=trim(cvalue), rc=rc)
-          if (chkerr(rc,__LINE__,u_FILE_u)) return
-          call NUOPC_CompAttributeSet(gcomp, name='scol_nj', value=trim(cvalue), rc=rc)
-          if (chkerr(rc,__LINE__,u_FILE_u)) return
+          ni = 1
+          nj = 1
 
           write(logunit,'(a)')' single point mode is active'
           write(logunit,'(a,f13.5,a,f13.5,a)')' scol_lon is ',scol_lon,' and scol_lat is '
 
        end if
 
-       write(cvalue,*) scol_area
+       ! save for the remaining components
+       scol_cached    = .true.
+       scol_c_lon     = scol_lon
+       scol_c_lat     = scol_lat
+       scol_c_area    = scol_area
+       scol_c_lndmask = scol_lndmask
+       scol_c_lndfrac = scol_lndfrac
+       scol_c_ocnmask = scol_ocnmask
+       scol_c_ocnfrac = scol_ocnfrac
+       scol_c_ni      = ni
+       scol_c_nj      = nj
+
+       ! Set single column attribute values for this component
+       write(cvalue,'(es24.16e3)') scol_lon  ! 17 digits: exact round trip
+       call NUOPC_CompAttributeSet(gcomp, name='scol_lon', value=trim(cvalue), rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+       write(cvalue,'(es24.16e3)') scol_lat  ! 17 digits: exact round trip
+       call NUOPC_CompAttributeSet(gcomp, name='scol_lat', value=trim(cvalue), rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+       write(cvalue,*) ni
+       call NUOPC_CompAttributeSet(gcomp, name='scol_ni', value=trim(cvalue), rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+       write(cvalue,*) nj
+       call NUOPC_CompAttributeSet(gcomp, name='scol_nj', value=trim(cvalue), rc=rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+       write(cvalue,'(es24.16e3)') scol_area  ! 17 digits: exact round trip
        call NUOPC_CompAttributeSet(gcomp, name='scol_area', value=trim(cvalue), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
@@ -1484,7 +1590,7 @@ contains
        call NUOPC_CompAttributeSet(gcomp, name='scol_lndmask', value=trim(cvalue), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-       write(cvalue,*) scol_lndfrac
+       write(cvalue,'(es24.16e3)') scol_lndfrac  ! 17 digits: exact round trip
        call NUOPC_CompAttributeSet(gcomp, name='scol_lndfrac', value=trim(cvalue), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
@@ -1492,13 +1598,157 @@ contains
        call NUOPC_CompAttributeSet(gcomp, name='scol_ocnmask', value=trim(cvalue), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-       write(cvalue,*) scol_ocnfrac
+       write(cvalue,'(es24.16e3)') scol_ocnfrac  ! 17 digits: exact round trip
        call NUOPC_CompAttributeSet(gcomp, name='scol_ocnfrac', value=trim(cvalue), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+       if (trim(compname) == 'LND') then
+          write(logunit,'(a,i4,es24.16)')trim(subname)//' scol_lndmask, scol_lndfrac are ',&
+               scol_lndmask, scol_lndfrac
+       else if (trim(compname) == 'OCN') then
+          write(logunit,'(a,i4,es24.16)')trim(subname)//' scol_ocnmask, scol_ocnfrac are ',&
+               scol_ocnmask, scol_ocnfrac
+       end if
 
     end if
 
   end subroutine esm_set_single_column_attributes
+
+  !================================================================================
+  subroutine esm_scol_nearest(coords, lon, lat, nearest, rc)
+    ! Index of the mesh element nearest lon/lat (degrees), by great-circle distance.
+    ! coords(1:2,1:n) holds the elements' (lon, lat) in degrees, e.g. as the 2-d view
+    ! of ESMF_MeshGet's ownedElemCoords [lon1, lat1, lon2, lat2, ...]:
+    !    elemCoords(1:2,1:n) => ownedElemCoords ;  coords(1,i) = lon_i, coords(2,i) = lat_i
+    ! The first of equal minima is returned.
+    use ESMF         , only : ESMF_SUCCESS
+    use shr_const_mod, only : pi => shr_const_pi
+    real(r8), intent(in)  :: coords(:,:)
+    real(r8), intent(in)  :: lon, lat
+    integer , intent(out) :: nearest
+    integer , intent(out) :: rc
+    real(r8) :: d2r, a, amin
+    integer  :: i
+    rc = ESMF_SUCCESS
+    nearest = 0
+    if (size(coords,1) /= 2) then
+       call shr_log_error(' (esm_scol_nearest) ERROR: coords must be dimensioned (2, number of elements)', rc=rc)
+       return
+    end if
+    d2r  = pi/180._r8
+    amin = huge(1._r8)
+    nearest = 1
+    do i = 1, size(coords,2)
+       a = sin(0.5_r8*d2r*(coords(2,i)-lat))**2 + &
+           cos(d2r*lat)*cos(d2r*coords(2,i))*sin(0.5_r8*d2r*(coords(1,i)-lon))**2
+       if (a < amin) then
+          amin = a
+          nearest = i
+       end if
+    end do
+  end subroutine esm_scol_nearest
+
+  !================================================================================
+  subroutine esm_scol_fractions_from_mesh(gcomp, mesh, n, lndmask, lndfrac, ocnmask, ocnfrac, rc)
+    ! Land and ocean fraction and mask of element n of mesh, mapped from the mask mesh
+    ! (attribute mesh_mask) with the same regrid settings and thresholds that DOCN
+    ! (dshr_set_modelmask) and CTSM (lnd_set_lndmask_from_maskmesh) use in a 3-D run,
+    ! so the single column gets bit-for-bit the fractions of the 3-D model.
+
+    use ESMF , only : ESMF_GridComp, ESMF_Mesh, ESMF_MeshCreate, ESMF_MeshGet, ESMF_FILEFORMAT_ESMFMESH
+    use ESMF , only : ESMF_Field, ESMF_FieldCreate, ESMF_FieldGet, ESMF_FieldFill, ESMF_FieldDestroy
+    use ESMF , only : ESMF_FieldRegridStore, ESMF_FieldRegrid, ESMF_RouteHandle, ESMF_RouteHandleDestroy
+    use ESMF , only : ESMF_REGRIDMETHOD_CONSERVE, ESMF_NORMTYPE_DSTAREA, ESMF_UNMAPPEDACTION_IGNORE
+    use ESMF , only : ESMF_TERMORDER_SRCSEQ, ESMF_REGION_TOTAL, ESMF_TYPEKIND_R8, ESMF_MESHLOC_ELEMENT
+    use ESMF , only : ESMF_DistGrid, ESMF_DistGridGet, ESMF_Array, ESMF_ArrayCreate, ESMF_ArrayDestroy
+    use ESMF , only : ESMF_MeshDestroy, ESMF_SUCCESS
+    use NUOPC, only : NUOPC_CompAttributeGet
+
+    type(ESMF_GridComp), intent(inout) :: gcomp
+    type(ESMF_Mesh)    , intent(inout) :: mesh
+    integer            , intent(in)    :: n
+    integer            , intent(out)   :: lndmask, ocnmask
+    real(r8)           , intent(out)   :: lndfrac, ocnfrac
+    integer            , intent(out)   :: rc
+
+    type(ESMF_Mesh)        :: mesh_mask
+    type(ESMF_Field)       :: field_mask, field_dst
+    type(ESMF_RouteHandle) :: rhandle
+    type(ESMF_DistGrid)    :: distgrid_mask
+    type(ESMF_Array)       :: elemMaskArray
+    character(len=CL)      :: meshfile_mask
+    real(r8), pointer      :: dataptr1d(:)
+    real(r8), pointer      :: mask_src(:)  ! pointer: the ESMF_Array references it
+    integer                :: lsize_mask
+    integer                :: srcMaskValue = 0
+    integer                :: dstMaskValue = -987987
+    integer                :: srcTermProcessing_Value = 0
+    real(r8)               :: fminval = 0.001_r8
+    real(r8)               :: fmaxval = 1._r8
+    character(len=*), parameter :: subname = ' (esm_scol_fractions_from_mesh) '
+
+    rc = ESMF_SUCCESS
+    call NUOPC_CompAttributeGet(gcomp, name='mesh_mask', value=meshfile_mask, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+    mesh_mask = ESMF_MeshCreate(trim(meshfile_mask), fileformat=ESMF_FILEFORMAT_ESMFMESH, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    field_mask = ESMF_FieldCreate(mesh_mask, ESMF_TYPEKIND_R8, meshloc=ESMF_MESHLOC_ELEMENT, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_FieldFill(field_mask, dataFillScheme="const", rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    field_dst = ESMF_FieldCreate(mesh, ESMF_TYPEKIND_R8, meshloc=ESMF_MESHLOC_ELEMENT, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+    call ESMF_FieldRegridStore(field_mask, field_dst, routehandle=rhandle, &
+         srcMaskValues=(/srcMaskValue/), dstMaskValues=(/dstMaskValue/), &
+         regridmethod=ESMF_REGRIDMETHOD_CONSERVE, normType=ESMF_NORMTYPE_DSTAREA, &
+         srcTermProcessing=srcTermProcessing_Value, &
+         ignoreDegenerate=.true., unmappedaction=ESMF_UNMAPPEDACTION_IGNORE, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+    call ESMF_MeshGet(mesh_mask, elementdistGrid=distgrid_mask, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_DistGridGet(distgrid_mask, localDe=0, elementCount=lsize_mask, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    allocate(mask_src(lsize_mask))
+    elemMaskArray = ESMF_ArrayCreate(distgrid_mask, mask_src, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_MeshGet(mesh_mask, elemMaskArray=elemMaskArray, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_FieldGet(field_mask, farrayptr=dataptr1d, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    dataptr1d(:) = mask_src(:)
+
+    call ESMF_FieldRegrid(field_mask, field_dst, routehandle=rhandle, &
+         termorderflag=ESMF_TERMORDER_SRCSEQ, zeroregion=ESMF_REGION_TOTAL, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_FieldGet(field_dst, farrayptr=dataptr1d, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+
+    ! same arithmetic and thresholds as dshr_set_modelmask / lnd_set_lndmask_from_maskmesh
+    lndfrac = 1._r8 - dataptr1d(n)
+    if (lndfrac > fmaxval) lndfrac = 1._r8
+    if (lndfrac < fminval) lndfrac = 0._r8
+    ocnfrac = 1._r8 - lndfrac
+    lndmask = 0
+    if (lndfrac /= 0._r8) lndmask = 1
+    ocnmask = 0
+    if (ocnfrac /= 0._r8) ocnmask = 1
+
+    call ESMF_RouteHandleDestroy(rhandle, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_FieldDestroy(field_mask, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_FieldDestroy(field_dst, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_ArrayDestroy(elemMaskArray, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_MeshDestroy(mesh_mask, rc=rc)
+    if (chkerr(rc,__LINE__,u_FILE_u)) return
+    deallocate(mask_src)
+
+  end subroutine esm_scol_fractions_from_mesh
 
   !================================================================================
   subroutine esm_finalize(driver, rc)
