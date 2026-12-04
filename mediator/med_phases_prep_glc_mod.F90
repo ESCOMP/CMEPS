@@ -845,12 +845,6 @@ contains
     ! to the glc grid (in multiple elevation classes) using bilinear interpolation
     ! ------------------------------------------------------------------------
 
-    ! TODO(wjs, 2015-01-20) This implies that we pass data to CISM even in places that
-    ! CISM says is ocean (so CISM will ignore the incoming value). This differs from the
-    ! current glint implementation, which sets acab and artm to 0 over ocean (although
-    ! notes that this could lead to a loss of conservation). Figure out how to handle
-    ! this case.
-
     ! get fieldlist from FBlndAccum2glc_l
     call ESMF_FieldBundleGet(FBlndAccum2glc_l, fieldCount=fieldCount, rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -990,11 +984,6 @@ contains
        ! perform vertical interpolation of data onto ice sheet topography
        ! This maps all of the input elevation classes into an export to glc without elevation classes
        ! ------------------------------------------------------------------------
-
-       ! TODO(wjs, 2015-01-20) This implies that we pass data to CISM even in places that
-       ! CISM says is ocean (so CISM will ignore the incoming value). This differs from the
-       ! current glint implementation, which sets acab and artm to 0 over ocean (although
-       ! notes that this could lead to a loss of conservation). Figure out how to handle this case.
 
        do nfld = 1, size(fldnames_to_glc)
 
