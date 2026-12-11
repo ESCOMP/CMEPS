@@ -845,12 +845,6 @@ contains
     ! to the glc grid (in multiple elevation classes) using bilinear interpolation
     ! ------------------------------------------------------------------------
 
-    ! TODO(wjs, 2015-01-20) This implies that we pass data to CISM even in places that
-    ! CISM says is ocean (so CISM will ignore the incoming value). This differs from the
-    ! current glint implementation, which sets acab and artm to 0 over ocean (although
-    ! notes that this could lead to a loss of conservation). Figure out how to handle
-    ! this case.
-
     ! get fieldlist from FBlndAccum2glc_l
     call ESMF_FieldBundleGet(FBlndAccum2glc_l, fieldCount=fieldCount, rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -990,11 +984,6 @@ contains
        ! perform vertical interpolation of data onto ice sheet topography
        ! This maps all of the input elevation classes into an export to glc without elevation classes
        ! ------------------------------------------------------------------------
-
-       ! TODO(wjs, 2015-01-20) This implies that we pass data to CISM even in places that
-       ! CISM says is ocean (so CISM will ignore the incoming value). This differs from the
-       ! current glint implementation, which sets acab and artm to 0 over ocean (although
-       ! notes that this could lead to a loss of conservation). Figure out how to handle this case.
 
        do nfld = 1, size(fldnames_to_glc)
 
@@ -1218,9 +1207,9 @@ contains
     call fldbun_getdata1d(is_local%wrap%FBImp(compglc(ns),compglc(ns)), Sg_frac_fieldname, frac_g, rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-    ! get  frac_g_ec - the glc_elevclass gives the elevation class of each
-    ! glc grid cell, assuming that the grid cell is ice-covered, spans [1 -> ungriddedcount]
-    call field_getdata2d(toglc_frlnd(ns)%field_frac_g_ec, frac_g_ec, rc=rc) ! module field
+    ! get frac_g_ec - the fractional ice cover for each glc elevation class (including the
+    ! bare land elevation class), spans [1 -> ungriddedcount]
+    call field_getdata2d(toglc_frlnd(ns)%field_frac_g_ec, frac_g_ec, rc=rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
     call glc_get_fractional_icecov(ungriddedCount-1, topo_g, frac_g, frac_g_ec, logunit)
 
