@@ -476,7 +476,7 @@ contains
     ncomp = 6
 
     ! Note that, in contrast to fields in other components, we force non-negative values
-    ! for ROF fields
+    ! for many ROF fields
     if (present(ungridded_index)) then
        call ESMF_FieldGet(lfield, farrayPtr=data2d, rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
@@ -498,6 +498,30 @@ contains
           data1d(i) = (nf*100) * abs(cos(pi*lat(i)/180.0_R8) * &
                sin((pi*lon(i)/180.0_R8) - (ncomp-1)*(pi/3.0_R8)) ) + (ncomp*10.0_R8)
        end do
+       ! For some fields we introduce negative values. We base the sign on longitude so
+       ! that we get large continuous regions of positive and negative values. On a
+       ! regular lat-lon grid, the longitude quadrant [0, 90) contains roughly 1/4 of the
+       ! points. We take the modulo of lon relative to 360 to normalize longitudes so this
+       ! works regardless of whether longitudes run 0 to 360 or -180 to 180.
+       if (trim(fldname) == 'Forr_rofl' .or. trim(fldname) == 'Forr_rofl_glc') then
+          ! For these fields, we want some negative values, but with more positive
+          ! than negative so the integrated sum remains positive. Negate values in
+          ! the single quadrant, so roughly 1/4 of the values are negative.
+          do i = 1,size(data1d)
+             if (modulo(lon(i), 360.0_r8) < 90.0_r8) then
+                data1d(i) = -data1d(i)
+             end if
+          end do
+       else if (trim(fldname) == 'Forr_rofi' .or. trim(fldname) == 'Forr_rofi_glc') then
+          ! For these fields, we want the reverse: more negative than positive, so
+          ! negate values outside of that quadrant, giving roughly 3/4 negative
+          ! values.
+          do i = 1,size(data1d)
+             if (modulo(lon(i), 360.0_r8) >= 90.0_r8) then
+                data1d(i) = -data1d(i)
+             end if
+          end do
+       end if
     end if
 
   end subroutine field_setexport
