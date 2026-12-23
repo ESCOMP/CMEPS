@@ -1,11 +1,12 @@
 water_tracer_initial_ratios = "0.1:2"
 water_tracers_do_checks = .true.
 
-! Test logic for both removing and not removing water tracers;
+! Test logic for both removing and not removing negative runoff;
 ! this is currently the default, but set it explicitly
 ! in case the default changes in the future
 remove_negative_runoff_glc = .false.
-remove_negative_runoff_lnd = .true.
+remove_negative_runoff_lnd_liq = .true.
+remove_negative_runoff_lnd_ice = .true.
 
 ! Tracers currently aren't mapped properly for irrigation
 ! (https://github.com/escomp/cmeps/issues/675), so bypass tracer checks for this field
