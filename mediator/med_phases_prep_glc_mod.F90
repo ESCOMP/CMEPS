@@ -46,7 +46,6 @@ module med_phases_prep_glc_mod
   use med_global_sums_mod   , only : med_global_sums
   use nuopc_shr_methods     , only : alarmInit
   use glc_elevclass_mod     , only : glc_get_num_elevation_classes
-  use glc_elevclass_mod     , only : glc_get_elevation_classes
   use glc_elevclass_mod     , only : glc_get_fractional_icecov
   use wtracers_mod          , only : wtracers_present, wtracers_get_num_tracers, WTRACERS_SUFFIX
   use perf_mod              , only : t_startf, t_stopf
@@ -515,7 +514,7 @@ contains
     ! Prepare the GLC export Fields from the mediator
     !---------------------------------------
 
-    use med_phases_history_mod, only :  med_phases_history_write_lnd2glc
+    use med_phases_history_mod, only :  med_phases_history_write_data2glc
 
     ! input/output variables
     type(ESMF_GridComp)  :: gcomp
@@ -637,8 +636,21 @@ contains
        call ESMF_LogWrite(trim(subname)//": glc_avg alarm is not ringing - returning", ESMF_LOGMSG_INFO)
     end if
 
+    ! -------------------------------------------------
     ! Average and map data from land (and possibly ocean)
-    if (do_avg) then
+    ! -------------------------------------------------
+    write_histaux_l2x1yrg = .false.
+    if (lndAccum2glc_cnt > 0) then
+       call NUOPC_CompAttributeGet(gcomp, name="histaux_l2x1yrg", value=cvalue, &
+            isPresent=isPresent, isSet=isSet, rc=rc)
+       if (ChkErr(rc,__LINE__,u_FILE_u)) return
+       if (isPresent .and. isSet) then
+          read(cvalue,*) write_histaux_l2x1yrg
+       end if
+    end if
+
+    do_avg_check: if (do_avg) then
+
        if (ESMF_FieldBundleIsCreated(FBlndAccum2glc_l)) then
           ! Average import from accumulated land import data as long as the accumulator has
           ! been created (if accum_lnd2glc is false, the accumulator isn't created, but this
@@ -655,6 +667,9 @@ contains
           end if
        end if
 
+       ! -------------------------------------------------
+       ! ocean to glc coupling
+       ! -------------------------------------------------
        if (is_local%wrap%ocn2glc_coupling) then
           ! Average import from accumulated ocn import data
           do n = 1, size(fldnames_fr_ocn)
@@ -695,23 +710,24 @@ contains
                 where (data2d == 0._r8) data2d = shr_const_spval
              end do
           end do
+
+          ! Write import auxiliary file for ocn if appropriate
+          ! Note that although this config variable contains the l2x string - it is also used to trigger
+          ! in ocn input data that is destined for glc
+          if (write_histaux_l2x1yrg) then
+             call med_phases_history_write_data2glc(gcomp, fldbun_import=FBocnAccum2glc_o, comp_import=compocn, rc=rc)
+             if (ChkErr(rc,__LINE__,u_FILE_u)) return
+          end if
+
+          ! Reset ocean accumulator
           ocnAccum2glc_cnt = 0
           call fldbun_reset(FBocnAccum2glc_o, value=czero, rc=rc)
           if (chkErr(rc,__LINE__,u_FILE_u)) return
        end if
 
-       ! Determine if auxiliary file will be written
-       write_histaux_l2x1yrg = .false.
-       if (lndAccum2glc_cnt > 0) then
-          call NUOPC_CompAttributeGet(gcomp, name="histaux_l2x1yrg", value=cvalue, &
-               isPresent=isPresent, isSet=isSet, rc=rc)
-          if (ChkErr(rc,__LINE__,u_FILE_u)) return
-          if (isPresent .and. isSet) then
-             read(cvalue,*) write_histaux_l2x1yrg
-          end if
-       end if
-
-       ! Write auxiliary history file if flag is set and accumulation is being done
+       ! -------------------------------------------------
+       ! lnd to glc coupling
+       ! -------------------------------------------------
        if (is_local%wrap%lnd2glc_coupling) then
           ! Map accumulated field bundle from land grid (with elevation classes) to glc grid (without elevation classes)
           ! and set FBExp(compglc(ns)) data
@@ -719,38 +735,46 @@ contains
           call med_phases_prep_glc_map_lnd2glc(gcomp, rc)
           if (chkErr(rc,__LINE__,u_FILE_u)) return
 
+          ! Write lnd2glc export data
           if (write_histaux_l2x1yrg) then
-             call med_phases_history_write_lnd2glc(gcomp, FBlndAccum2glc_l, &
-                  fldbun_glc=is_local%wrap%FBExp(compglc(:)), rc=rc)
+             call med_phases_history_write_data2glc(gcomp, fldbun_export=is_local%wrap%FBExp(compglc(:)), rc=rc)
              if (ChkErr(rc,__LINE__,u_FILE_u)) return
           end if
 
-          lndAccum2glc_cnt = 0
-          call fldbun_reset(FBlndAccum2glc_l, value=czero, rc=rc)
-          if (chkErr(rc,__LINE__,u_FILE_u)) return
-       else
-          if (write_histaux_l2x1yrg) then
-             call med_phases_history_write_lnd2glc(gcomp, FBlndAccum2glc_l, rc)
-             if (ChkErr(rc,__LINE__,u_FILE_u)) return
-          end if
+          if (dbug_flag > 1) then
+             do ns = 1,is_local%wrap%num_icesheets
+                call fldbun_diagnose(is_local%wrap%FBExp(compglc(ns)), string=trim(subname)//' FBexp(compglc) ', rc=rc)
+                if (chkErr(rc,__LINE__,u_FILE_u)) return
+             end do
+          endif
        end if
 
-       if (dbug_flag > 1) then
-          do ns = 1,is_local%wrap%num_icesheets
-             call fldbun_diagnose(is_local%wrap%FBExp(compglc(ns)), string=trim(subname)//' FBexp(compglc) ', rc=rc)
-             if (chkErr(rc,__LINE__,u_FILE_u)) return
-          end do
-       endif
+       ! Write lnd2glc import data
+       if (write_histaux_l2x1yrg) then
+          call med_phases_history_write_data2glc(gcomp, fldbun_import=FBlndAccum2glc_l, comp_import=complnd, rc=rc)
+          if (ChkErr(rc,__LINE__,u_FILE_u)) return
+       end if
+
+       lndAccum2glc_cnt = 0
+       call fldbun_reset(FBlndAccum2glc_l, value=czero, rc=rc)
+       if (chkErr(rc,__LINE__,u_FILE_u)) return
+
+    end if do_avg_check
+
+    ! -------------------------------------------------
+    ! Check for nans in fields export to glc
+    ! -------------------------------------------------
+    if (is_local%wrap%lnd2glc_coupling) then
+       do ns = 1,is_local%wrap%num_icesheets
+          call FB_check_for_nans(is_local%wrap%FBExp(compglc(ns)), maintask, logunit, rc=rc)
+          if (ChkErr(rc,__LINE__,u_FILE_u)) return
+       end do
     end if
 
-    ! Check for nans in fields export to glc
-    do ns = 1,is_local%wrap%num_icesheets
-       call FB_check_for_nans(is_local%wrap%FBExp(compglc(ns)), maintask, logunit, rc=rc)
-       if (ChkErr(rc,__LINE__,u_FILE_u)) return
-    end do
-
+    ! -------------------------------------------------
     ! Check water tracers (if there are no water tracers or these checks aren't enabled,
     ! this will return without doing anything)
+    ! -------------------------------------------------
     do ns = 1,is_local%wrap%num_icesheets
        call med_methods_FB_check_wtracers(is_local%wrap%FBExp(compglc(ns)), rc=rc)
        if (chkerr(rc,__LINE__,u_FILE_u)) return
@@ -790,8 +814,7 @@ contains
     type(InternalState) :: is_local
     real(r8), pointer   :: topolnd_g_ec(:,:)      ! topo in elevation classes
     real(r8), pointer   :: topoglc_g(:)           ! ice topographic height on the glc grid extracted from glc import
-    real(r8), pointer   :: ice_covered_g(:)       ! if points on the glc grid is ice-covered (1) or ice-free (0)
-    integer , pointer   :: elevclass_g(:)         ! elevation classes glc grid
+    real(r8), pointer   :: ice_covered_g(:)       ! ice-covered fraction of each glc grid cell, in [0,1]
     real(r8), pointer   :: dataexp1d_g(:)
     real(r8), pointer   :: dataexp2d_g(:,:)
     real(r8), pointer   :: dataptr2d(:,:)
@@ -821,12 +844,6 @@ contains
     ! Map the accumulated land field from the land grid (in multiple elevation classes)
     ! to the glc grid (in multiple elevation classes) using bilinear interpolation
     ! ------------------------------------------------------------------------
-
-    ! TODO(wjs, 2015-01-20) This implies that we pass data to CISM even in places that
-    ! CISM says is ocean (so CISM will ignore the incoming value). This differs from the
-    ! current glint implementation, which sets acab and artm to 0 over ocean (although
-    ! notes that this could lead to a loss of conservation). Figure out how to handle
-    ! this case.
 
     ! get fieldlist from FBlndAccum2glc_l
     call ESMF_FieldBundleGet(FBlndAccum2glc_l, fieldCount=fieldCount, rc=rc)
@@ -891,11 +908,18 @@ contains
        call fldbun_getdata1d(is_local%wrap%FBImp(compglc(ns),compglc(ns)), Sg_topo_fieldname, topoglc_g, rc)
        if (chkErr(rc,__LINE__,u_FILE_u)) return
 
-       ! get elevation classes including bare land
-       ! for grid cells that are ice-free, the elevation class is set to 0.
+       ! Note: ice_covered_g can be fractional, in the range [0,1]. The value sent to glc in each
+       ! grid cell is a weighted sum: ice_covered_g times the value vertically interpolated
+       ! between elevation classes, plus (1 - ice_covered_g) times the bare land value.
+       ! For ice_covered_g = 0 or 1, this is the same as choosing one or the other.
        lsize_g = size(ice_covered_g)
-       allocate(elevclass_g(lsize_g))
-       call glc_get_elevation_classes(ice_covered_g, topoglc_g, elevclass_g, logunit)
+       do n = 1, lsize_g
+          if (ice_covered_g(n) < 0._r8 .or. ice_covered_g(n) > 1._r8) then
+             write(logunit,*) subname//' ERROR: ice_covered_g out of range [0,1]: n, value =', n, ice_covered_g(n)
+             call shr_log_error(subname//' ERROR: ice_covered_g out of range [0,1]', rc=rc)
+             return
+          end if
+       end do
 
        ! Determine topo field in multiple elevation classes on the glc grid
        call fldbun_getdata2d(toglc_frlnd(ns)%FBlndAccum2glc_g, 'Sl_topo_elev', topolnd_g_ec, rc=rc)
@@ -961,11 +985,6 @@ contains
        ! This maps all of the input elevation classes into an export to glc without elevation classes
        ! ------------------------------------------------------------------------
 
-       ! TODO(wjs, 2015-01-20) This implies that we pass data to CISM even in places that
-       ! CISM says is ocean (so CISM will ignore the incoming value). This differs from the
-       ! current glint implementation, which sets acab and artm to 0 over ocean (although
-       ! notes that this could lead to a loss of conservation). Figure out how to handle this case.
-
        do nfld = 1, size(fldnames_to_glc)
 
           ! Get a pointer to the land data in multiple elevation classes on the glc grid
@@ -978,14 +997,11 @@ contains
 
           ! Apply pre-computed vertical interpolation indices and weights
           do n = 1, lsize_g
-             if (elevclass_g(n) /= 0) then
-                ! ice-covered cells: vertically interpolate between bounding ECs
-                dataexp1d_g(n) = dataptr2d(index_lower(n), n) * weight_lower(n) &
-                               + dataptr2d(index_upper(n), n) * weight_upper(n)
-             else
-                ! non ice-covered cells: use bare land value (EC index 1)
-                dataexp1d_g(n) = dataptr2d(1, n)
-             end if
+             ! weighted sum of the vertically interpolated EC value (ice-covered part)
+             ! and the bare land value (EC index 1; ice-free part)
+             dataexp1d_g(n) = ice_covered_g(n) * (dataptr2d(index_lower(n), n) * weight_lower(n)   &
+                                                + dataptr2d(index_upper(n), n) * weight_upper(n))  &
+                            + (1._r8 - ice_covered_g(n)) * dataptr2d(1, n)
           end do
 
        end do ! end loop over fields (nflds)
@@ -1008,18 +1024,12 @@ contains
 
           ! Apply pre-computed vertical interpolation indices and weights
           do n = 1, lsize_g
-             if (elevclass_g(n) /= 0) then
-                ! ice-covered cells: vertically interpolate between bounding ECs
-                do t = 1, num_wtracers
-                   dataexp2d_g(t, n) = dataptr3d(index_lower(n), t, n) * weight_lower(n) &
-                                     + dataptr3d(index_upper(n), t, n) * weight_upper(n)
-                end do
-             else
-                ! non ice-covered cells: use bare land value (EC index 1)
-                do t = 1, num_wtracers
-                   dataexp2d_g(t, n) = dataptr3d(1, t, n)
-                end do
-             end if
+             ! weighted sum, as for the fields above
+             do t = 1, num_wtracers
+                dataexp2d_g(t, n) = ice_covered_g(n) * (dataptr3d(index_lower(n), t, n) * weight_lower(n)   &
+                                                      + dataptr3d(index_upper(n), t, n) * weight_upper(n))  &
+                                  + (1._r8 - ice_covered_g(n)) * dataptr3d(1, t, n)
+             end do
           end do
 
        end if
@@ -1040,7 +1050,6 @@ contains
        end if
 
        ! clean up memory that is ice sheet dependent
-       deallocate(elevclass_g)
        deallocate(index_lower)
        deallocate(index_upper)
        deallocate(weight_lower)
@@ -1198,9 +1207,9 @@ contains
     call fldbun_getdata1d(is_local%wrap%FBImp(compglc(ns),compglc(ns)), Sg_frac_fieldname, frac_g, rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
 
-    ! get  frac_g_ec - the glc_elevclass gives the elevation class of each
-    ! glc grid cell, assuming that the grid cell is ice-covered, spans [1 -> ungriddedcount]
-    call field_getdata2d(toglc_frlnd(ns)%field_frac_g_ec, frac_g_ec, rc=rc) ! module field
+    ! get frac_g_ec - the fractional ice cover for each glc elevation class (including the
+    ! bare land elevation class), spans [1 -> ungriddedcount]
+    call field_getdata2d(toglc_frlnd(ns)%field_frac_g_ec, frac_g_ec, rc=rc)
     if (chkerr(rc,__LINE__,u_FILE_u)) return
     call glc_get_fractional_icecov(ungriddedCount-1, topo_g, frac_g, frac_g_ec, logunit)
 

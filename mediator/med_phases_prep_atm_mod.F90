@@ -11,7 +11,9 @@ module med_phases_prep_atm_mod
   use med_constants_mod     , only : dbug_flag   => med_constants_dbug_flag
   use med_utils_mod         , only : memcheck    => med_memcheck
   use med_utils_mod         , only : chkerr      => med_utils_ChkErr
-  use med_global_sums_mod   , only : med_global_sums
+  use med_enthalpy_mod      , only : med_enthalpy_init
+  use med_enthalpy_mod      , only : component_computes_enthalpy_flux
+  use med_enthalpy_mod      , only : global_htot_corr, global_hrof_corr
   use med_methods_mod       , only : FB_diagnose => med_methods_FB_diagnose
   use med_methods_mod       , only : FB_fldchk   => med_methods_FB_FldChk
   use med_methods_mod       , only : FB_getfldptr=> med_methods_FB_GetFldPtr
@@ -31,9 +33,6 @@ module med_phases_prep_atm_mod
   private
 
   public :: med_phases_prep_atm
-  public :: med_phases_prep_atm_enthalpy_correction
-
-  real(r8), public :: global_htot_corr(1) = 0._r8  ! enthalpy correction from med_phases_prep_ocn
 
   character(len=13) :: fldnames_from_ocn(5) = (/'Faoo_fbrf_ocn','Faoo_fdms_ocn','Faoo_fco2_ocn',&
                                                 'Faoo_fn2o_ocn','Faoo_fnh3_ocn'/)
@@ -234,13 +233,37 @@ contains
       end if
     end do
 
-    ! Add enthalpy correction to sensible heat if appropriate
-    if (FB_FldChk(is_local%wrap%FBExp(compatm), 'Faxx_sen', rc=rc)) then
-       call FB_getfldptr(is_local%wrap%FBExp(compatm), 'Faxx_sen', dataptr1, rc=rc)
-       if (ChkErr(rc,__LINE__,u_FILE_u)) return
-       do n = 1,size(dataptr1)
-          dataptr1(n) = dataptr1(n) + global_htot_corr(1)
-       end do
+    ! Determine component_computes_enthalpy_flux if it is unset
+    ! (normally already set by med_phases_prep_ocn_init)
+    if (trim(component_computes_enthalpy_flux) == 'unset') then
+       call med_enthalpy_init(gcomp, rc)
+       if (chkerr(rc,__LINE__,u_FILE_u)) return
+    end if
+
+    ! Only do the following correction if the mediator is computing the enthalpy to be sent to the ocean
+    ! from rain, snow, etc.
+    ! Note that global_htot_corr is preset to zero as a module variable - and will only be set differently
+    ! if med_enthalpy_correction is called in component_computes_enthalpy_flux == 'med'
+    if (trim(component_computes_enthalpy_flux) == 'med') then
+       if ( FB_FldChk(is_local%wrap%FBExp(compatm), 'Faxx_sen' , rc=rc)) then
+          call FB_getfldptr(is_local%wrap%FBExp(compatm), 'Faxx_sen', dataptr1, rc=rc)
+          if (ChkErr(rc,__LINE__,u_FILE_u)) return
+          do n = 1,size(dataptr1)
+             dataptr1(n) = dataptr1(n) + global_htot_corr
+          end do
+       end if
+    end if
+
+    ! Only do the following if the atmosphere is computing the enthalpy to be sent to the ocean
+    ! from rain, snow, etc.
+    if (trim(component_computes_enthalpy_flux) == 'atm') then
+       if (FB_FldChk(is_local%wrap%FBExp(compatm), 'Faxx_hrof', rc=rc)) then
+          call FB_getfldptr(is_local%wrap%FBExp(compatm), 'Faxx_hrof', dataptr1, rc=rc)
+          if (ChkErr(rc,__LINE__,u_FILE_u)) return
+          do n = 1,size(dataptr1)
+             dataptr1(n) = global_hrof_corr
+          end do
+       end if
     end if
 
     ! Check for nans in fields export to atm
@@ -260,35 +283,5 @@ contains
     if (maintask) call ufs_trace_wrapper("cmeps", "med_phases_prep_atm", "E")
   end subroutine med_phases_prep_atm
 
-  !-----------------------------------------------------------------------------
-  subroutine med_phases_prep_atm_enthalpy_correction (gcomp, hcorr, rc)
-
-    ! Enthalpy correction term calculation called by med_phases_prep_ocn_accum in
-    ! med_phases_prep_ocn_mod
-    ! Note that this is only called if the following fields are in FBExp(compocn)
-    ! 'Faxa_rain','Foxx_hrain','Faxa_snow' ,'Foxx_hsnow',
-    ! 'Foxx_evap','Foxx_hevap','Foxx_hcond','Foxx_rofl',
-    ! 'Foxx_hrofl','Foxx_rofi','Foxx_hrofi','Foxx_rofl_glc',
-    ! 'Foxx_hrofl_glc','Foxx_rofi_glc','Foxx_hrofi_glc'
-
-    ! input/output variables
-    type(ESMF_GridComp) , intent(in)  :: gcomp
-    real(r8)            , intent(in)  :: hcorr(:)
-    integer             , intent(out) :: rc
-
-    ! local variables
-    type(InternalState) :: is_local
-    !---------------------------------------
-
-    rc = ESMF_SUCCESS
-
-    nullify(is_local%wrap)
-    call ESMF_GridCompGetInternalState(gcomp, is_local, rc)
-    if (chkErr(rc,__LINE__,u_FILE_u)) return
-
-    call med_global_sums(gcomp, hcorr, global_htot_corr(1), rc)
-    if (ChkErr(rc,__LINE__,u_FILE_u)) return
-
-  end subroutine med_phases_prep_atm_enthalpy_correction
 
 end module med_phases_prep_atm_mod
