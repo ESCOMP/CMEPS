@@ -6,16 +6,16 @@ module med_phases_post_rof_mod
   use NUOPC                 , only : NUOPC_CompAttributeGet
   use ESMF                  , only : ESMF_Clock, ESMF_ClockIsCreated
   use ESMF                  , only : ESMF_LogWrite, ESMF_LOGMSG_INFO, ESMF_SUCCESS
-  use ESMF                  , only : ESMF_GridComp, ESMF_GridCompGet
+  use ESMF                  , only : ESMF_GridComp
   use ESMF                  , only : ESMF_Mesh, ESMF_MESHLOC_ELEMENT, ESMF_TYPEKIND_R8
   use ESMF                  , only : ESMF_Field
   use ESMF                  , only : ESMF_FieldBundle, ESMF_FieldBundleCreate
   use ESMF                  , only : ESMF_FieldBundleGet, ESMF_FieldBundleAdd
-  use ESMF                  , only : ESMF_VM, ESMF_VMAllreduce, ESMF_REDUCE_SUM
   use med_kind_mod          , only : CX=>SHR_KIND_CX, CS=>SHR_KIND_CS, CL=>SHR_KIND_CL, R8=>SHR_KIND_R8
   use med_internalstate_mod , only : complnd, compocn, compice, comprof
   use med_internalstate_mod , only : InternalState, maintask, logunit
   use med_utils_mod         , only : chkerr    => med_utils_ChkErr
+  use med_global_sums_mod   , only : med_global_sums
   use med_constants_mod     , only : dbug_flag => med_constants_dbug_flag
   use med_phases_history_mod, only : med_phases_history_write_comp
   use med_map_mod           , only : med_map_field_packed
@@ -37,7 +37,7 @@ module med_phases_post_rof_mod
   public  :: med_phases_post_rof
   private :: med_phases_post_rof_create_rof_field_bundle
   private :: med_phases_post_rof_remove_negative_runoff
-  private :: remove_negative_runoff_local_sums
+  private :: remove_negative_runoff_compute_summands
   private :: remove_negative_runoff_apply
   private :: remove_negative_runoff_write_diags
 
@@ -334,18 +334,26 @@ contains
 
     ! local variables
     type(InternalState) :: is_local
-    type(ESMF_VM)       :: vm
     real(r8), pointer   :: runoff_flux(:)            ! temporary 1d pointer to the bulk field
     real(r8), pointer   :: runoff_flux_wtracers(:,:) ! temporary 2d pointer to the water tracer field, dimensioned [tracerNum, gridcell]
     logical             :: have_wtracers ! whether a water tracer version of this field exists
     integer             :: num_wtracers  ! number of water tracers for this field (0 if no water tracer version)
     real(r8), pointer   :: areas(:)
-    ! For each of the following, element 1 is for the bulk field and elements
-    ! 2:num_wtracers+1 are for the water tracers, if present:
-    real(r8), allocatable :: local_positive(:), global_positive(:)
-    real(r8), allocatable :: local_negative(:), global_negative(:)
-    real(r8), allocatable :: local_positive_final(:), global_positive_final(:)
-    real(r8), allocatable :: local_negative_final(:), global_negative_final(:)
+
+    ! The local_* variables below hold per-grid-cell contributions to the corresponding
+    ! global sums. These are kept per grid cell, rather than being summed up locally here,
+    ! so that the global sums can be computed in a manner that is independent of processor
+    ! count if bfbflag is set.
+    !
+    ! For the local variables, the first dimension is over local grid cells and the second
+    ! dimension is over bulk water plus water tracers; the global variables have just the
+    ! latter dimension. For the latter dimension, the first element is for bulk water; the
+    ! remaining elements are for water tracers.
+    real(r8), allocatable :: local_positive(:,:), local_negative(:,:)
+    real(r8), allocatable :: local_positive_final(:,:), local_negative_final(:,:)
+    real(r8), allocatable :: global_positive(:), global_negative(:)
+    real(r8), allocatable :: global_positive_final(:), global_negative_final(:)
+
     integer :: t
 
     integer, parameter :: dbug_threshold = 20 ! threshold for writing debug information in this subroutine
@@ -381,25 +389,23 @@ contains
       num_wtracers = 0
     end if
 
-    allocate(local_positive(1+num_wtracers))
-    allocate(local_negative(1+num_wtracers))
+    allocate(local_positive(size(runoff_flux), 1+num_wtracers))
+    allocate(local_negative(size(runoff_flux), 1+num_wtracers))
     allocate(global_positive(1+num_wtracers))
     allocate(global_negative(1+num_wtracers))
 
-    call remove_negative_runoff_local_sums(runoff_flux, areas, local_positive(1), local_negative(1))
+    call remove_negative_runoff_compute_summands(runoff_flux, areas, local_positive(:,1), local_negative(:,1))
     do t = 1, num_wtracers
-      call remove_negative_runoff_local_sums(runoff_flux_wtracers(t,:), areas, &
-           local_positive(1+t), local_negative(1+t))
+      call remove_negative_runoff_compute_summands(runoff_flux_wtracers(t,:), areas, &
+           local_positive(:,1+t), local_negative(:,1+t))
     end do
 
-    call ESMF_GridCompGet(gcomp, vm=vm, rc=rc)
+    call med_global_sums(gcomp, local_positive, global_positive, rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
-    call ESMF_VMAllreduce(vm, senddata=local_positive, recvdata=global_positive, count=1+num_wtracers, &
-         reduceflag=ESMF_REDUCE_SUM, rc=rc)
+    call med_global_sums(gcomp, local_negative, global_negative, rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
-    call ESMF_VMAllreduce(vm, senddata=local_negative, recvdata=global_negative, count=1+num_wtracers, &
-         reduceflag=ESMF_REDUCE_SUM, rc=rc)
-    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    deallocate(local_positive)
+    deallocate(local_negative)
     if (maintask .and. dbug_flag > dbug_threshold) then
       call remove_negative_runoff_write_diags('Before correction: '//trim(field_name), &
            global_positive, global_negative)
@@ -412,22 +418,22 @@ contains
 
     if (dbug_flag > dbug_threshold) then
       ! Recompute positives, negatives and total sum for output diagnostic purposes
-      allocate(local_positive_final(1+num_wtracers))
-      allocate(local_negative_final(1+num_wtracers))
+      allocate(local_positive_final(size(runoff_flux), 1+num_wtracers))
+      allocate(local_negative_final(size(runoff_flux), 1+num_wtracers))
       allocate(global_positive_final(1+num_wtracers))
       allocate(global_negative_final(1+num_wtracers))
-      call remove_negative_runoff_local_sums(runoff_flux, areas, &
-           local_positive_final(1), local_negative_final(1))
+      call remove_negative_runoff_compute_summands(runoff_flux, areas, &
+           local_positive_final(:,1), local_negative_final(:,1))
       do t = 1, num_wtracers
-        call remove_negative_runoff_local_sums(runoff_flux_wtracers(t,:), areas, &
-             local_positive_final(1+t), local_negative_final(1+t))
+        call remove_negative_runoff_compute_summands(runoff_flux_wtracers(t,:), areas, &
+             local_positive_final(:,1+t), local_negative_final(:,1+t))
       end do
-      call ESMF_VMAllreduce(vm, senddata=local_positive_final, recvdata=global_positive_final, count=1+num_wtracers, &
-           reduceflag=ESMF_REDUCE_SUM, rc=rc)
+      call med_global_sums(gcomp, local_positive_final, global_positive_final, rc)
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
-      call ESMF_VMAllreduce(vm, senddata=local_negative_final, recvdata=global_negative_final, count=1+num_wtracers, &
-           reduceflag=ESMF_REDUCE_SUM, rc=rc)
+      call med_global_sums(gcomp, local_negative_final, global_negative_final, rc)
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
+      deallocate(local_positive_final)
+      deallocate(local_negative_final)
       if (maintask) then
         call remove_negative_runoff_write_diags('After correction: '//trim(field_name), &
              global_positive_final, global_negative_final)
@@ -441,32 +447,34 @@ contains
 
   end subroutine med_phases_post_rof_remove_negative_runoff
 
-  subroutine remove_negative_runoff_local_sums(runoff_flux, areas, local_positive, local_negative)
+  subroutine remove_negative_runoff_compute_summands(runoff_flux, areas, local_positive, local_negative)
     !---------------------------------------------------------------
-    ! Compute the local area-weighted sums of positive and negative runoff for one runoff
-    ! field or one water tracer of a runoff field
+    ! Compute the per-grid-cell area-weighted summands of positive and negative runoff for
+    ! one runoff field or one water tracer of a runoff field. They are returned per grid
+    ! cell (rather than being summed here) so that the caller can compute the global sums
+    ! in a processor-count-independent manner if desired.
 
     ! input/output variables
     real(r8), intent(in)  :: runoff_flux(:)
     real(r8), intent(in)  :: areas(:)
-    real(r8), intent(out) :: local_positive
-    real(r8), intent(out) :: local_negative
+    real(r8), intent(out) :: local_positive(:)
+    real(r8), intent(out) :: local_negative(:)
 
     ! local variables
     integer :: n
     !---------------------------------------
 
-    local_positive = 0.0_r8
-    local_negative = 0.0_r8
+    local_positive(:) = 0.0_r8
+    local_negative(:) = 0.0_r8
     do n = 1, size(runoff_flux)
       if (runoff_flux(n) >= 0.0_r8) then
-        local_positive = local_positive + areas(n) * runoff_flux(n)
+        local_positive(n) = areas(n) * runoff_flux(n)
       else
-        local_negative = local_negative + areas(n) * runoff_flux(n)
+        local_negative(n) = areas(n) * runoff_flux(n)
       end if
     end do
 
-  end subroutine remove_negative_runoff_local_sums
+  end subroutine remove_negative_runoff_compute_summands
 
   subroutine remove_negative_runoff_apply(runoff_flux, global_positive, global_negative)
     !---------------------------------------------------------------
